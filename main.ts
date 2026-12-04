@@ -4,8 +4,12 @@
 // reachability over block/run states, so a cell is forced exactly when every valid completion of
 // its line agrees), worklist propagation across rows and columns, probing when propagation stalls
 // (try both values of an unknown cell; a contradiction forces the other value, and deductions
-// common to both tries are kept), and depth-first search as the fallback. The search is budgeted
-// by counted work (line solves), never by the clock, so two runs on the same set write identical
+// common to both tries are kept), and depth-first search as the fallback. For large sparse
+// puzzles, where line solving alone forces almost nothing, loopy belief propagation over the
+// line factors (weighted forward-backward DP per line) estimates each cell's P(filled); cells
+// several BP runs agree on are fixed by decimation, each batch checked by exact propagation,
+// and the remainder finished by exact search. The search is budgeted by counted work (line
+// solves and BP line DPs), never by the clock, so two runs on the same set write identical
 // bytes.
 //
 // Input : $MAKEFUN_INPUT_DIR/<id>/puzzle.txt   ("<width> <height>", row clues, column clues)
@@ -123,6 +127,8 @@ class Puzzle {
   constructor(width, height, rowClues, colClues) {
     this.w = width;
     this.h = height;
+    this.rowClues = rowClues;
+    this.colClues = colClues;
     this.rowAuto = rowClues.map(buildAutomaton);
     this.colAuto = colClues.map(buildAutomaton);
     this.totalFilled = 0;
@@ -269,8 +275,9 @@ class Puzzle {
 
   // Depth-first search with propagation and (optionally) probing. `budget`
   // is { left } in weighted line solves. Returns a solved grid, or null when
-  // the budget runs out.
-  search(grid, dirtyRows, dirtyCols, budget, useProbing) {
+  // the budget runs out. When `belief` (per-cell P(filled) from BP) is given,
+  // the branching value follows the belief instead of the global density.
+  search(grid, dirtyRows, dirtyCols, budget, useProbing, belief) {
     const status = this.propagate(grid, dirtyRows, dirtyCols);
     if (status === 'solved') return grid;
     if (status === 'contradiction') return null;
@@ -282,37 +289,308 @@ class Puzzle {
     }
     const { list, first } = this.unknownsByConstraint(grid);
     const index = list[0];
-    const second = first === F ? E : F;
-    for (const value of [first, second]) {
+    const firstVal = belief ? (belief[index] >= 0.5 ? F : E) : first;
+    const second = firstVal === F ? E : F;
+    for (const value of [firstVal, second]) {
       const child = grid.slice();
       child[index] = value;
       const [dr, dc] = this.seedFor(index);
-      const solved = this.search(child, dr, dc, budget, useProbing);
+      const solved = this.search(child, dr, dc, budget, useProbing, belief);
       if (solved) return solved;
       if (this.work > budget.left) return null;
     }
     return null;
   }
 
-  // Solve with a work budget. Two phases share the budget: plain DFS first
-  // (cheap when it works), then DFS with probing (stronger, dearer). Work is
-  // counted in weighted line solves and accumulates across phases.
+  // BP-guided decimation. `grid` is assumed to sit at a propagation fixed
+  // point. Each round runs one BeliefProp per damping in opts.dampings
+  // (messages warm-start across rounds), fixes every unknown cell all runs
+  // agree on beyond opts.threshold, and re-propagates. A batch that
+  // contradicts is reverted and halved. Mutates `grid`. Returns
+  // { status, belief }: 'solved', 'stuck' (no consensus cells left),
+  // 'contradiction' (a single consensus cell already contradicts), or
+  // 'budget'. `belief` is the runs' mean P(filled), for value ordering.
+  decimate(grid, opts, budget) {
+    const bps = opts.dampings.map(() => new BeliefProp(this));
+    let belief = null;
+    for (let iter = 0; ; iter++) {
+      if (this.work > budget.left) return { status: 'budget', belief };
+      const rounds = iter === 0 ? opts.firstRounds : opts.laterRounds;
+      const beliefs = bps.map((bp, k) => bp.run(grid, rounds, opts.dampings[k], this));
+      belief = new Float64Array(grid.length);
+      for (const b of beliefs) for (let i = 0; i < grid.length; i++) belief[i] += b[i] / beliefs.length;
+      const cands = [];
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] !== U) continue;
+        let allF = true;
+        let allE = true;
+        let minConf = 1;
+        for (const b of beliefs) {
+          if (b[i] < opts.threshold) allF = false;
+          if (b[i] > 1 - opts.threshold) allE = false;
+          const c = Math.abs(b[i] - 0.5);
+          if (c < minConf) minConf = c;
+        }
+        if (allF) cands.push([minConf, i, F]);
+        else if (allE) cands.push([minConf, i, E]);
+      }
+      if (cands.length === 0) return { status: 'stuck', belief };
+      cands.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+      let take = opts.batchCap > 0 ? cands.slice(0, opts.batchCap) : cands;
+      for (;;) {
+        const backup = grid.slice();
+        for (const [, i, v] of take) grid[i] = v;
+        const [dr, dc] = this.allDirty();
+        const st = this.propagate(grid, dr, dc);
+        if (st !== 'contradiction') {
+          if (st === 'solved') return { status: 'solved', belief };
+          break;
+        }
+        grid.set(backup);
+        if (take.length <= 1) return { status: 'contradiction', belief };
+        take = take.slice(0, Math.floor(take.length / 2));
+      }
+    }
+  }
+
+  // Solve with a work budget. Phases share the budget and work accumulates
+  // across them: exact propagation; plain DFS on small/medium puzzles;
+  // BP-guided decimation attempts (large sparse puzzles, where line solving
+  // alone forces almost nothing), each finished by exact search; and the
+  // original DFS-with-probing as the last resort.
   solve(budgetLeft) {
+    const budget = { left: budgetLeft };
     const grid = new Int8Array(this.w * this.h);
     const [dr, dc] = this.allDirty();
-    const budget = { left: budgetLeft };
-    const phaseA = Math.min(budgetLeft, 1000 + this.w * this.h * 400);
-    const solvedA = this.search(grid.slice(), dr, dc, { left: phaseA }, false);
-    if (solvedA) return { grid: solvedA, solved: true };
-    if (this.work < budgetLeft) {
-      const solvedB = this.search(grid, dr, dc, budget, true);
-      if (solvedB) return { grid: solvedB, solved: true };
+    const st = this.propagate(grid, dr, dc);
+    if (st === 'solved') return { grid, solved: true };
+    if (st === 'contradiction') return { grid, solved: false };
+    const area = this.w * this.h;
+    // Phase A: plain DFS (cheap when it works). Skipped for the largest
+    // puzzles, where it only burns budget.
+    if (area <= 2600) {
+      const phaseA = Math.min(budgetLeft, 1000 + area * 400);
+      const solvedA = this.search(grid.slice(), dr, dc, { left: phaseA }, false);
+      if (solvedA) return { grid: solvedA, solved: true };
     }
-    // Best effort: the grid after root propagation (unknowns written empty).
+    // Phase B: BP decimation attempts, strictest last. Each attempt starts
+    // from the propagated grid; its exact finish gets a slice of the
+    // remaining budget so later attempts still run.
+    const attempts = [
+      { dampings: [0.3, 0.5, 0.7], threshold: 0.999, firstRounds: 40, laterRounds: 8, batchCap: 0 },
+      { dampings: [0.3, 0.5, 0.7], threshold: 0.9999, firstRounds: 40, laterRounds: 8, batchCap: 0 },
+      { dampings: [0.5], threshold: 0.999, firstRounds: 40, laterRounds: 8, batchCap: 150 },
+    ];
+    for (let a = 0; a < attempts.length; a++) {
+      if (this.work > budgetLeft) break;
+      const g = grid.slice();
+      const dec = this.decimate(g, attempts[a], budget);
+      if (dec.status === 'solved') return { grid: g, solved: true };
+      if (dec.status === 'stuck' && this.work < budgetLeft) {
+        const remaining = budgetLeft - this.work;
+        const slice = a === attempts.length - 1 ? remaining : Math.floor(remaining / 2);
+        const [sdr, sdc] = this.allDirty();
+        const solved = this.search(g, sdr, sdc, { left: this.work + slice }, true, dec.belief);
+        if (solved) return { grid: solved, solved: true };
+      }
+    }
+    // Phase C: DFS with probing on the raw propagated grid.
+    if (this.work < budgetLeft) {
+      const solvedC = this.search(grid, dr, dc, budget, true);
+      if (solvedC) return { grid: solvedC, solved: true };
+    }
+    // Best effort: the propagated grid (unknowns written empty).
     const fallback = new Int8Array(this.w * this.h);
     const [fr, fc] = this.allDirty();
     this.propagate(fallback, fr, fc);
     return { grid: fallback, solved: false };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Belief propagation over line factors
+//
+// For large sparse puzzles exact line solving forces almost nothing, so the
+// solver first estimates each cell's P(filled) by loopy belief propagation:
+// every row and column is a factor over its cells, each cell sits in exactly
+// two factors, and messages are log-odds. A factor's message to a cell is
+// computed exactly with a weighted forward-backward DP over the same line
+// automaton (weights = the messages from the perpendicular factors). The
+// beliefs only guide decimation and value ordering; every fix is checked by
+// exact propagation and the final answer by exact search, so a wrong belief
+// costs time, never correctness. BP work is counted into puzzle.work
+// (n*S per line DP, scaled to the line-solve unit), never the clock.
+// ---------------------------------------------------------------------------
+
+// Transition tables for the counting DP: fillTo[s]/emptyTo[s] = successor
+// state of s under a filled/empty cell, or -1 when the step is impossible.
+function buildTrans(clue) {
+  const k = clue.length;
+  const offset = [0];
+  for (let b = 0; b < k; b++) offset.push(offset[b] + clue[b] + 1);
+  const S = offset[k] + 1;
+  const fillTo = new Int32Array(S).fill(-1);
+  const emptyTo = new Int32Array(S).fill(-1);
+  const accept = new Uint8Array(S);
+  accept[offset[k]] = 1;
+  if (k > 0) accept[offset[k - 1] + clue[k - 1]] = 1;
+  for (let b = 0; b < k; b++) {
+    for (let r = 0; r <= clue[b]; r++) {
+      const s = offset[b] + r;
+      if (r < clue[b]) fillTo[s] = s + 1;
+      if (r === 0) emptyTo[s] = s;
+      else if (r === clue[b]) emptyTo[s] = offset[b + 1];
+    }
+  }
+  emptyTo[offset[k]] = offset[k];
+  return { S, fillTo, emptyTo, accept };
+}
+
+// Weighted forward-backward over one line: with per-cell weights wF[i]/wE[i]
+// (relative), write each cell's marginal P(filled) under the line factor
+// into `out`. Rows are rescaled per position; the rescaling cancels in the
+// marginal ratio. fwd/bwd are scratch arrays of (n+1)*S doubles.
+function lineMarginals(n, trans, wF, wE, fwd, bwd, out) {
+  const { S, fillTo, emptyTo, accept } = trans;
+  fwd.fill(0);
+  fwd[0] = 1;
+  for (let i = 0; i < n; i++) {
+    const base = i * S;
+    const nb = (i + 1) * S;
+    const wf = wF[i];
+    const we = wE[i];
+    for (let s = 0; s < S; s++) {
+      const v = fwd[base + s];
+      if (v === 0) continue;
+      const ft = fillTo[s];
+      if (ft >= 0 && wf > 0) fwd[nb + ft] += v * wf;
+      const et = emptyTo[s];
+      if (et >= 0 && we > 0) fwd[nb + et] += v * we;
+    }
+    let mx = 0;
+    for (let s = 0; s < S; s++) if (fwd[nb + s] > mx) mx = fwd[nb + s];
+    if (mx > 0) for (let s = 0; s < S; s++) fwd[nb + s] /= mx;
+  }
+  bwd.fill(0);
+  const lastBase = n * S;
+  for (let s = 0; s < S; s++) bwd[lastBase + s] = accept[s];
+  for (let i = n - 1; i >= 0; i--) {
+    const base = i * S;
+    const nb = (i + 1) * S;
+    const wf = wF[i];
+    const we = wE[i];
+    for (let s = 0; s < S; s++) {
+      let v = 0;
+      const ft = fillTo[s];
+      if (ft >= 0 && wf > 0) v += wf * bwd[nb + ft];
+      const et = emptyTo[s];
+      if (et >= 0 && we > 0) v += we * bwd[nb + et];
+      bwd[base + s] = v;
+    }
+    let mx = 0;
+    for (let s = 0; s < S; s++) if (bwd[base + s] > mx) mx = bwd[base + s];
+    if (mx > 0) for (let s = 0; s < S; s++) bwd[base + s] /= mx;
+  }
+  for (let i = 0; i < n; i++) {
+    const base = i * S;
+    const nb = (i + 1) * S;
+    let f = 0;
+    let e = 0;
+    for (let s = 0; s < S; s++) {
+      const fv = fwd[base + s];
+      if (fv === 0) continue;
+      const ft = fillTo[s];
+      if (ft >= 0) f += fv * wF[i] * bwd[nb + ft];
+      const et = emptyTo[s];
+      if (et >= 0) e += fv * wE[i] * bwd[nb + et];
+    }
+    out[i] = f + e > 0 ? f / (f + e) : 0.5;
+  }
+}
+
+// One BP instance: message log-odds R (from row factors) and C (from column
+// factors) persist across run() calls, so decimation rounds warm-start.
+// Known cells in the grid pin their weights to +-BIG.
+class BeliefProp {
+  constructor(puzzle) {
+    this.w = puzzle.w;
+    this.h = puzzle.h;
+    this.rowTrans = puzzle.rowClues.map(buildTrans);
+    this.colTrans = puzzle.colClues.map(buildTrans);
+    let maxS = 1;
+    for (const t of this.rowTrans) if (t.S > maxS) maxS = t.S;
+    for (const t of this.colTrans) if (t.S > maxS) maxS = t.S;
+    const maxN = Math.max(this.w, this.h);
+    this.fwd = new Float64Array((maxN + 1) * maxS);
+    this.bwd = new Float64Array((maxN + 1) * maxS);
+    this.wF = new Float64Array(maxN);
+    this.wE = new Float64Array(maxN);
+    this.marg = new Float64Array(maxN);
+    this.R = new Float64Array(this.w * this.h);
+    this.C = new Float64Array(this.w * this.h);
+  }
+
+  // Run `rounds` BP sweeps (stopping early when messages settle) and return
+  // the per-cell belief P(filled). Counts work into puzzle.work.
+  run(grid, rounds, damping, puzzle) {
+    const { w, h, R, C, wF, wE, marg, fwd, bwd } = this;
+    const BIG = 30;
+    const setW = (lo, i) => {
+      if (lo >= 0) { wF[i] = 1; wE[i] = Math.exp(-lo); }
+      else { wF[i] = Math.exp(lo); wE[i] = 1; }
+    };
+    for (let round = 0; round < rounds; round++) {
+      let maxDelta = 0;
+      for (let r = 0; r < h; r++) {
+        for (let c = 0; c < w; c++) {
+          const i = r * w + c;
+          let lo = C[i];
+          if (grid[i] === F) lo = BIG;
+          else if (grid[i] === E) lo = -BIG;
+          setW(lo, c);
+        }
+        lineMarginals(w, this.rowTrans[r], wF, wE, fwd, bwd, marg);
+        puzzle.work += Math.round((w * this.rowTrans[r].S) / 30);
+        for (let c = 0; c < w; c++) {
+          const i = r * w + c;
+          const m = Math.min(1 - 1e-12, Math.max(1e-12, marg[c]));
+          const newR = Math.log(m / (1 - m)) - C[i];
+          const next = (1 - damping) * R[i] + damping * Math.max(-BIG, Math.min(BIG, newR));
+          const d = Math.abs(next - R[i]);
+          if (d > maxDelta) maxDelta = d;
+          R[i] = next;
+        }
+      }
+      for (let c = 0; c < w; c++) {
+        for (let r = 0; r < h; r++) {
+          const i = r * w + c;
+          let lo = R[i];
+          if (grid[i] === F) lo = BIG;
+          else if (grid[i] === E) lo = -BIG;
+          setW(lo, r);
+        }
+        lineMarginals(h, this.colTrans[c], wF, wE, fwd, bwd, marg);
+        puzzle.work += Math.round((h * this.colTrans[c].S) / 30);
+        for (let r = 0; r < h; r++) {
+          const i = r * w + c;
+          const m = Math.min(1 - 1e-12, Math.max(1e-12, marg[r]));
+          const newC = Math.log(m / (1 - m)) - R[i];
+          const next = (1 - damping) * C[i] + damping * Math.max(-BIG, Math.min(BIG, newC));
+          const d = Math.abs(next - C[i]);
+          if (d > maxDelta) maxDelta = d;
+          C[i] = next;
+        }
+      }
+      if (maxDelta < 1e-4) break;
+    }
+    const belief = new Float64Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      let lo = R[i] + C[i];
+      if (grid[i] === F) lo = BIG;
+      else if (grid[i] === E) lo = -BIG;
+      belief[i] = 1 / (1 + Math.exp(-lo));
+    }
+    return belief;
   }
 }
 
@@ -345,17 +623,18 @@ function gridText(grid, w, h) {
 }
 
 // Total work budget for the whole set, in weighted line solves (a line solve
-// costs its length). Calibrated on the practice set to finish in roughly a
-// third of the 60 s wall on this machine, leaving room for a slower grader
-// and a harder draw; see README. Work, never the clock, so runs agree.
-const TOTAL_WORK = 40000000;
+// costs its length; a BP line DP costs n*S/30, calibrated to the same rate).
+// The practice set uses ~25M of this; the cap keeps the worst case (a harder
+// draw burning the whole pool) near 40 s on this machine, inside the 60 s
+// wall with room for a slower grader. Work, never the clock, so runs agree.
+const TOTAL_WORK = 45000000;
 
 // Per-puzzle cap, scaled by area: mid-size puzzles get a generous cap (the
 // practice set's 44x43 needed ~9.7M across both phases), while the largest
 // puzzles share the pool more evenly.
 function capFor(w, h) {
   const area = w * h;
-  return area <= 2600 ? 4000 + area * 6000 : 7000000;
+  return area <= 2600 ? 4000 + area * 6000 : 15000000;
 }
 
 function main() {
@@ -372,6 +651,15 @@ function main() {
   // Smallest first: they solve for almost nothing, leaving the pool to the
   // large puzzles. Ties by id, so the order is deterministic.
   jobs.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
+  // Write a format-valid fallback for every instance up front, then
+  // overwrite each as it is solved: even a wall-clock kill mid-run leaves
+  // every instance answered.
+  for (const job of jobs) {
+    const { p } = job;
+    job.out = Array.from({ length: p.height }, () => '.'.repeat(p.width)).join('\n') + '\n';
+    mkdirSync(join(OUT_DIR, job.id), { recursive: true });
+    writeFileSync(join(OUT_DIR, job.id, 'solution.txt'), job.out);
+  }
   let pool = TOTAL_WORK;
   for (const job of jobs) {
     const { p } = job;
@@ -381,13 +669,10 @@ function main() {
       const { grid } = puzzle.solve(budget);
       pool -= puzzle.work;
       job.out = gridText(grid, p.width, p.height);
+      writeFileSync(join(OUT_DIR, job.id, 'solution.txt'), job.out);
     } catch {
-      job.out = Array.from({ length: p.height }, () => '.'.repeat(p.width)).join('\n') + '\n';
+      // Keep the fallback already written.
     }
-  }
-  for (const job of jobs) {
-    mkdirSync(join(OUT_DIR, job.id), { recursive: true });
-    writeFileSync(join(OUT_DIR, job.id, 'solution.txt'), job.out);
   }
 }
 
